@@ -12,7 +12,6 @@ local UIManager = require("ui/uimanager")
 local TextViewer = require("ui/widget/textviewer")
 local util = require("util")
 local _ = require("gettext")
-
 -- G_reader_settings is a global variable, no need to require it
 
 logger.info("MokuroReader: Loading plugin module...")
@@ -28,8 +27,416 @@ local MokuroReader = WidgetContainer:extend{
     enabled = true,
 }
 
+-- begin image helpers
+
+local IMAGE_EXTS = {
+    jpg = true,
+    jpeg = true,
+    png = true,
+    webp = true,
+}
+
+local function normalize_archive_path(path)
+    local s = tostring(path or "")
+    s = s:gsub("\\", "/")
+    s = s:gsub("^%./", "")
+    return s
+end
+
+local function basename(path)
+    return normalize_archive_path(path):match("([^/]+)$") or path
+end
+
+local function image_ext(path)
+    return tostring(path or ""):match("%.([%w]+)$")
+end
+
+local function is_image_path(path)
+    local ext = image_ext(path)
+    return ext and IMAGE_EXTS[ext:lower()] or false
+end
+
+
+local function scale_dims(w, h, max_w, max_h)
+    local scale = math.min(max_w / w, max_h / h, 1)
+    return math.max(1, math.floor(w * scale)), math.max(1, math.floor(h * scale)), scale
+end
+
+function MokuroReader:_writeAnkiJpegFromBytes(bytes, target_base)
+    local RenderImage = require("ui/renderimage")
+
+    local max_w = 900
+    local max_h = 1400
+    local quality = 70
+    -- max_w = 700
+    -- max_h = 1100
+    -- quality = 60
+
+    local bb = RenderImage:renderImageData(bytes, #bytes, false)
+    if not bb then
+        logger.warn("MokuroReader: could not render image data for Anki JPEG")
+        return nil
+    end
+
+    local src_w = bb:getWidth()
+    local src_h = bb:getHeight()
+    local dst_w, dst_h, scale = scale_dims(src_w, src_h, max_w, max_h)
+
+    local out_bb = bb
+    if scale < 1 then
+        out_bb = RenderImage:scaleBlitBuffer(bb, dst_w, dst_h)
+        -- scaleBlitBuffer frees bb by default when it actually scales.
+    end
+
+    local target_path = target_base .. ".jpg"
+
+    local ok, err = pcall(function()
+        out_bb:writeJPG(target_path, quality)
+    end)
+
+    if out_bb and out_bb.free then
+        out_bb:free()
+    end
+
+    if not ok then
+        logger.warn("MokuroReader: writeJPG failed:", err)
+        return nil
+    end
+
+    return target_path
+end
+
+local function clamp(v, min_v, max_v)
+    v = tonumber(v)
+    if not v then return min_v end
+    if v < min_v then return min_v end
+    if v > max_v then return max_v end
+    return v
+end
+
+local ANKI_FRAME_STYLE = {
+    -- Frame color.
+    r = 0xFF,
+    g = 0xFF,
+    b = 0x00,
+    a = 0x88,
+
+    -- Thickness as a fraction of the shorter image side.
+    -- 0.012 = 1.2%; for a 1600px-tall page, this gives ~19px.
+    thickness_ratio = 0.012,
+    thickness_min = 12,
+    thickness_max = 36,
+
+    -- Padding expands the Mokuro textbox before drawing the frame.
+    -- This keeps the frame away from the text.
+    padding_ratio = 0.018,
+    padding_min = 18,
+    padding_max = 56,
+
+    -- Rounded-corner radius as a fraction of the shorter image side.
+    -- Set radius_ratio = 0 to force square corners.
+    radius_ratio = 0.018,
+    radius_min = 18,
+    radius_max = 60,
+
+    -- JPEG quality for the final image.
+    jpg_quality = 88,
+}
+
+
+local function round(n)
+    return math.floor(n + 0.5)
+end
+
+local function clamp(v, min_v, max_v)
+    v = tonumber(v)
+    if not v then return min_v end
+    if v < min_v then return min_v end
+    if v > max_v then return max_v end
+    return v
+end
+
+local function adaptive_px(short_side, ratio, min_px, max_px)
+    return clamp(round(short_side * ratio), min_px, max_px)
+end
+
+local function clamp_rect(x, y, w, h, max_w, max_h)
+    x = clamp(round(x), 0, max_w - 1)
+    y = clamp(round(y), 0, max_h - 1)
+    w = clamp(round(w), 1, max_w - x)
+    h = clamp(round(h), 1, max_h - y)
+    return x, y, w, h
+end
+
+local function point_in_rounded_rect(px, py, x, y, w, h, r)
+    -- Rectangle with square corners.
+    if r <= 0 then
+        return px >= x and px < x + w and py >= y and py < y + h
+    end
+
+    local right = x + w - 1
+    local bottom = y + h - 1
+
+    if px < x or px > right or py < y or py > bottom then
+        return false
+    end
+
+    -- Central vertical/horizontal bands are always inside.
+    if px >= x + r and px <= right - r then
+        return true
+    end
+
+    if py >= y + r and py <= bottom - r then
+        return true
+    end
+
+    -- Corner circles.
+    local cx
+    if px < x + r then
+        cx = x + r
+    else
+        cx = right - r
+    end
+
+    local cy
+    if py < y + r then
+        cy = y + r
+    else
+        cy = bottom - r
+    end
+
+    local dx = px - cx
+    local dy = py - cy
+
+    return dx * dx + dy * dy <= r * r
+end
+
+local function paintRoundedBorderBlend(bb, x, y, w, h, border, radius, color)
+    if not bb or w <= 0 or h <= 0 or border <= 0 then
+        return
+    end
+
+    radius = math.max(0, math.floor(radius or 0))
+    border = math.max(1, math.floor(border or 1))
+
+    -- Radius cannot exceed half the rectangle.
+    radius = math.min(radius, math.floor(math.min(w, h) / 2))
+
+    local inner_x = x + border
+    local inner_y = y + border
+    local inner_w = w - 2 * border
+    local inner_h = h - 2 * border
+    local inner_r = math.max(0, radius - border)
+
+    local has_inner = inner_w > 0 and inner_h > 0
+
+    for py = y, y + h - 1 do
+        for px = x, x + w - 1 do
+            local in_outer = point_in_rounded_rect(px, py, x, y, w, h, radius)
+
+            if in_outer then
+                local in_inner = false
+
+                if has_inner then
+                    in_inner = point_in_rounded_rect(
+                        px,
+                        py,
+                        inner_x,
+                        inner_y,
+                        inner_w,
+                        inner_h,
+                        inner_r
+                    )
+                end
+
+                if not in_inner then
+                    bb:setPixelBlend(px, py, color)
+                end
+            end
+        end
+    end
+end
+
+function MokuroReader:_writeFramedAnkiImage(bytes, target_base, ctx)
+    local RenderImage = require("ui/renderimage")
+    local Blitbuffer = require("ffi/blitbuffer")
+
+    if not ctx or not ctx.page_data or not ctx.block or not ctx.block.box then
+        logger.warn("MokuroReader:_writeFramedAnkiImage: missing ctx/page_data/block/box")
+        return nil
+    end
+
+    local page_data = ctx.page_data
+    local box = ctx.block.box
+
+    local img_w = tonumber(page_data.img_width)
+    local img_h = tonumber(page_data.img_height)
+
+    if not img_w or not img_h or img_w <= 0 or img_h <= 0 then
+        logger.warn(
+            "MokuroReader:_writeFramedAnkiImage: invalid Mokuro image dimensions:",
+            tostring(page_data.img_width),
+            tostring(page_data.img_height)
+        )
+        return nil
+    end
+
+    local bb = RenderImage:renderImageData(bytes, #bytes, false)
+    if not bb then
+        logger.warn("MokuroReader:_writeFramedAnkiImage: renderImageData failed")
+        return nil
+    end
+
+    local out_w = bb:getWidth()
+    local out_h = bb:getHeight()
+    local short_side = math.min(out_w, out_h)
+
+    -- Force RGB32 so the frame can be yellow even if the source page decodes
+    -- as grayscale.
+    local rgb_bb = Blitbuffer.new(out_w, out_h, Blitbuffer.TYPE_BBRGB32)
+    rgb_bb:blitFrom(bb)
+    bb:free()
+
+    -- Convert Mokuro coordinates to decoded BlitBuffer coordinates.
+    local sx = out_w / img_w
+    local sy = out_h / img_h
+
+    local x1 = tonumber(box[1]) * sx
+    local y1 = tonumber(box[2]) * sy
+    local x2 = tonumber(box[3]) * sx
+    local y2 = tonumber(box[4]) * sy
+
+    if not x1 or not y1 or not x2 or not y2 then
+        logger.warn("MokuroReader:_writeFramedAnkiImage: invalid box coordinates")
+        rgb_bb:free()
+        return nil
+    end
+
+    -- Adaptive visual parameters.
+    local style = ANKI_FRAME_STYLE
+
+    local border = adaptive_px(
+        short_side,
+        style.thickness_ratio,
+        style.thickness_min,
+        style.thickness_max
+    )
+
+    local padding = adaptive_px(
+        short_side,
+        style.padding_ratio,
+        style.padding_min,
+        style.padding_max
+    )
+
+    local radius = adaptive_px(
+        short_side,
+        style.radius_ratio,
+        style.radius_min,
+        style.radius_max
+    )
+
+    -- Expand the frame outward so it is not too tight around the text.
+    local frame_x = x1 - padding
+    local frame_y = y1 - padding
+    local frame_w = (x2 - x1) + 2 * padding
+    local frame_h = (y2 - y1) + 2 * padding
+
+    frame_x, frame_y, frame_w, frame_h = clamp_rect(
+        frame_x,
+        frame_y,
+        frame_w,
+        frame_h,
+        out_w,
+        out_h
+    )
+
+    -- Radius must fit inside the frame. Keep it slightly conservative.
+    radius = clamp(radius, 0, math.floor(math.min(frame_w, frame_h) / 2))
+
+    local yellow = Blitbuffer.ColorRGB32(
+        style.r,
+        style.g,
+        style.b,
+        style.a
+    )
+
+
+    -- Rounded border if radius > 0. Square border if radius == 0.
+    --
+    -- paintBorderRGB32 signature:
+    --   x, y, w, h, border_width, color, radius, anti_alias
+
+    local ok_draw, draw_err = pcall(function()
+        paintRoundedBorderBlend(
+            rgb_bb,
+            frame_x,
+            frame_y,
+            frame_w,
+            frame_h,
+            border,
+            radius,
+            yellow
+        )
+    end)
+
+    if not ok_draw then
+        logger.warn(
+            "MokuroReader:_writeFramedAnkiImage: blended rounded border failed:",
+            tostring(draw_err)
+        )
+    end
+
+    -- Fallback: square border, in case rounded RGB borders behave badly on a
+    -- particular KOReader build.
+    if not ok_draw then
+        logger.warn(
+            "MokuroReader:_writeFramedAnkiImage: rounded border failed; falling back:",
+            tostring(draw_err)
+        )
+
+        pcall(function()
+            rgb_bb:paintBorderRGB32(
+                frame_x,
+                frame_y,
+                frame_w,
+                frame_h,
+                border,
+                yellow,
+                0,
+                0
+            )
+        end)
+    end
+
+    local target_path = target_base .. "_framed.jpg"
+
+    local ok_write, write_err = pcall(function()
+        rgb_bb:writeJPG(target_path, style.jpg_quality)
+    end)
+
+    rgb_bb:free()
+
+    if not ok_write then
+        logger.warn("MokuroReader:_writeFramedAnkiImage: writeJPG failed:", tostring(write_err))
+        return nil
+    end
+
+    return target_path
+end
+
+-- end image helpers
+
 function MokuroReader:init()
     logger.info("MokuroReader: init() called")
+
+    -- Explicit compatibility handle for anki.koplugin.
+    self.ui["Mokuro"] = self
+
+    self.ui.menu:registerToMainMenu(self)
+    self.parser = MokuroParser:new()
+
+    logger.info("MokuroReader: Parser created")
     
     self.ui.menu:registerToMainMenu(self)
     self.parser = MokuroParser:new()
@@ -245,12 +652,30 @@ function MokuroReader:onMokuroTap(ges)
         logger.dbg("MokuroReader: No text blocks on this page")
         return false
     end
+
+    self._anki_context = {
+        page_no = page_no,
+        page_data = page_data,
+    }
     
     logger.info("MokuroReader: Page has", #page_data.blocks, "text blocks, checking tap position")
     
     -- Find which block was tapped
     local tapped_block = self:findBlockAtPosition(page_data, ges.pos)
-    
+        self._anki_context = {
+        page_no = page_no,
+        page_data = page_data,
+        block = tapped_block,
+    }
+
+    logger.warn(
+        "MokuroReader: stored Anki context page:",
+        page_no,
+        "img_path:",
+        page_data.img_path,
+        "box:",
+        tapped_block.box and table.concat(tapped_block.box, ",")
+    )
     if not tapped_block then
         logger.dbg("MokuroReader: Tap not on any text block")
         return false  -- Let page turning work
@@ -422,7 +847,15 @@ function MokuroReader:showMokuroPopupWithText(block, block_text)
                     
                     -- Calculate context (block_text is captured in this closure)
                     local prev_context, next_context = calculateContext(block_text, cleaned_text)
-                    
+
+                    -- Store selection so get_selection() can return it to the Anki plugin
+                    reader.last_selection = {
+                        text = cleaned_text,
+                        block_text = strip_cjk_spaces(block_text),
+                        prev = prev_context or "",
+                        next = next_context or "",
+                    }
+
                     -- Set ui.highlight.selected_text for VocabBuilder's "highlight" field
                     if ui.highlight then
                         ui.highlight.selected_text = {
@@ -436,6 +869,8 @@ function MokuroReader:showMokuroPopupWithText(block, block_text)
                             return prev_context or "", next_context or ""
                         end
                     end
+
+                    
                     
                     -- DON'T close the popup - let the dictionary open on top of it
                     -- The popup stays underneath, like with footnotes
@@ -453,6 +888,7 @@ function MokuroReader:showMokuroPopupWithText(block, block_text)
     end
     
     function self.mokuro_popup:onTapClose()
+        reader.last_selection = nil
         UIManager:close(mokuro_popup)
         return true
     end
@@ -582,6 +1018,188 @@ function MokuroReader:findBlockAtPosition(page_data, tap_pos)
     return nil
 end
 
+-- begin screenshot functions
+
+function MokuroReader:_findImageEntry(reader, page_data, page_no)
+    local wanted = page_data and page_data.img_path
+    local wanted_norm = normalize_archive_path(wanted)
+    local wanted_base = basename(wanted_norm)
+
+    local images = {}
+    local matched = nil
+
+    for entry in reader:iterate() do
+        if entry.mode == "file" and is_image_path(entry.path) then
+            table.insert(images, entry.path)
+
+            local entry_norm = normalize_archive_path(entry.path)
+
+            if wanted_norm ~= "" and (
+                entry_norm == wanted_norm
+                or entry_norm:sub(-#wanted_norm) == wanted_norm
+                or basename(entry_norm) == wanted_base
+            ) then
+                matched = entry.path
+            end
+        end
+    end
+
+    if matched then
+        return matched
+    end
+
+    -- fallback only; img_path should be preferred
+    table.sort(images)
+    return images[page_no] or images[page_no + 1]
+end
+
+function MokuroReader:get_context_picture(target_base)
+
+    if self._anki_context then
+        logger.warn(
+            "MokuroReader:get_context_picture page_no:",
+            self._anki_context.page_no,
+            "img_path:",
+            self._anki_context.page_data and self._anki_context.page_data.img_path
+        )
+    end
+
+    local ctx = self._anki_context
+    if not ctx or not target_base then
+        logger.warn("MokuroReader: No Anki page context for picture")
+        return nil
+    end
+
+    if not self.ui or not self.ui.document or not self.ui.document.file then
+        logger.warn("MokuroReader:get_context_picture: missing self.ui.document.file")
+        return nil
+    end
+
+    local Archiver = require("ffi/archiver")
+    local reader = Archiver.Reader:new()
+
+    if not reader:open(self.ui.document.file) then
+        logger.warn("MokuroReader: Could not open CBZ for image extraction")
+        return nil
+    end
+
+
+    local image_entry = self:_findImageEntry(reader, ctx.page_data, ctx.page_no)
+
+    if not image_entry then
+        reader:close()
+        logger.warn("MokuroReader: Could not find page image in CBZ")
+        return nil
+    end
+
+    local bytes = reader:extractToMemory(image_entry)
+
+    reader:close()
+
+    if not bytes or bytes == "" then
+        logger.warn("MokuroReader: Could not extract page image:", image_entry)
+        return nil
+    end
+
+    local ext = (image_ext(image_entry) or "jpg"):lower()
+    if ext == "jpeg" then
+        ext = "jpg"
+    end
+
+    local framed_path = self:_writeFramedAnkiImage(bytes, target_base, ctx)
+    if framed_path then
+        return framed_path
+    end
+
+    local target_path = target_base .. "." .. ext
+
+    local f = io.open(target_path, "wb")
+    if not f then
+        logger.warn("MokuroReader: Could not write temp image:", target_path)
+        return nil
+    end
+
+    f:write(bytes)
+    f:close()
+
+    return target_path
+
+end
+
+function MokuroReader:get_selection()
+    local s = self.last_selection
+    if not s then return nil end
+    -- Anki's get_word_context bolds the word itself; return the full sentence.
+    return s.block_text
+end
+
+-- end screenshot functions
+
+local function plain_find(haystack, needle)
+    if not haystack or not needle or needle == "" then
+        return nil, nil
+    end
+    return haystack:find(needle, 1, true)
+end
+
+function MokuroReader:get_anki_word_context(lookup_word)
+    local s = self.last_selection
+
+    if not s then
+        logger.warn("MokuroReader:get_anki_word_context: no last_selection")
+        return nil
+    end
+
+    local full = strip_cjk_spaces(s.block_text or "")
+    local selected = strip_cjk_spaces(s.text or "")
+    local lookup = strip_cjk_spaces(lookup_word or "")
+
+    if full == "" then
+        logger.warn("MokuroReader:get_anki_word_context: empty block_text")
+        return nil
+    end
+
+    -- Prefer bolding the actual current lookup word if it appears in the text.
+    -- This helps when the user edits/refines the dictionary lookup.
+    local start_pos, end_pos = plain_find(full, lookup)
+
+    -- Fallback: bold the text originally selected in the Mokuro popup.
+    if not start_pos then
+        start_pos, end_pos = plain_find(full, selected)
+    end
+
+    if start_pos then
+        local context = table.concat({
+            full:sub(1, start_pos - 1),
+            "<b>",
+            full:sub(start_pos, end_pos),
+            "</b>",
+            full:sub(end_pos + 1),
+        })
+
+        logger.warn(
+            "MokuroReader:get_anki_word_context: built context len:",
+            #context
+        )
+
+        return context
+    end
+
+    -- Last fallback: use prev/selected/next if calculateContext succeeded earlier.
+    if selected ~= "" and ((s.prev or "") ~= "" or (s.next or "") ~= "") then
+        local context = (s.prev or "") .. "<b>" .. selected .. "</b>" .. (s.next or "")
+        logger.warn("MokuroReader:get_anki_word_context: fallback prev/selected/next")
+        return context
+    end
+
+    -- Final fallback: full textbox without bolding.
+    logger.warn(
+        "MokuroReader:get_anki_word_context: could not locate lookup/selection in block; returning full block"
+    )
+
+    return full
+end
+
 function MokuroReader:addToMainMenu(menu_items)
     menu_items.mokuro = {
         text = _("Mokuro Reader"),
@@ -686,3 +1304,4 @@ end
 logger.info("MokuroReader: Module loaded successfully")
 
 return MokuroReader
+
