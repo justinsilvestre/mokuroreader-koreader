@@ -25,6 +25,8 @@ local MokuroReader = WidgetContainer:extend{
     parser = nil,
     current_page = nil,
     enabled = true,
+    panel_zoom_enabled = true, -- Enable mokuro support in panel zoom
+    show_tap_zones_in_panel = true, -- Show visual indicators for tap zones in panel zoom
 }
 
 -- begin image helpers
@@ -437,12 +439,7 @@ function MokuroReader:init()
     self.parser = MokuroParser:new()
 
     logger.info("MokuroReader: Parser created")
-    
-    self.ui.menu:registerToMainMenu(self)
-    self.parser = MokuroParser:new()
-    
-    logger.info("MokuroReader: Parser created")
-    
+
     -- Hook into document ready
     self.onReaderReady = function()
         logger.info("MokuroReader: onReaderReady triggered")
@@ -505,6 +502,9 @@ function MokuroReader:checkAndLoadMokuro()
         
         -- NOW register touch zones after data is loaded
         self:registerTouchZones()
+
+        -- Hook into panel zoom if available
+        self:hookPanelZoom()
     else
         logger.dbg("MokuroReader: No mokuro data in this CBZ")
     end
@@ -653,16 +653,18 @@ function MokuroReader:onMokuroTap(ges)
         return false
     end
 
-    self._anki_context = {
-        page_no = page_no,
-        page_data = page_data,
-    }
-    
     logger.info("MokuroReader: Page has", #page_data.blocks, "text blocks, checking tap position")
-    
+
     -- Find which block was tapped
     local tapped_block = self:findBlockAtPosition(page_data, ges.pos)
-        self._anki_context = {
+
+    if not tapped_block then
+        logger.dbg("MokuroReader: Tap not on any text block")
+        return false  -- Let page turning work
+    end
+
+    -- Store Anki context so screenshot / sentence-mining knows the tapped block
+    self._anki_context = {
         page_no = page_no,
         page_data = page_data,
         block = tapped_block,
@@ -676,10 +678,6 @@ function MokuroReader:onMokuroTap(ges)
         "box:",
         tapped_block.box and table.concat(tapped_block.box, ",")
     )
-    if not tapped_block then
-        logger.dbg("MokuroReader: Tap not on any text block")
-        return false  -- Let page turning work
-    end
     
     -- Show the popup for this block
     return self:showMokuroPopup(tapped_block)
@@ -1018,6 +1016,293 @@ function MokuroReader:findBlockAtPosition(page_data, tap_pos)
     return nil
 end
 
+-- ============================================
+-- PANEL ZOOM SUPPORT
+-- ============================================
+
+function MokuroReader:hookPanelZoom()
+    if not self.ui.highlight then
+        logger.dbg("MokuroReader: No highlight module, skipping panel zoom hook")
+        return
+    end
+
+    -- Only hook if not already hooked
+    if self.ui.highlight._mokuro_panel_zoom_hooked then
+        logger.dbg("MokuroReader: Panel zoom already hooked")
+        return
+    end
+
+    logger.info("MokuroReader: Hooking panel zoom...")
+
+    -- Save original onPanelZoom
+    local original_onPanelZoom = self.ui.highlight.onPanelZoom
+
+    -- Create a reference to self for the closure
+    local mokuro_reader = self
+
+    -- Replace with our version
+    self.ui.highlight.onPanelZoom = function(highlight_self, arg, ges)
+        -- Check if mokuro is enabled and we have data
+        if not mokuro_reader.enabled or not mokuro_reader.mokuro_data or not mokuro_reader.panel_zoom_enabled then
+            -- Fall back to original
+            return original_onPanelZoom(highlight_self, arg, ges)
+        end
+
+        -- Get panel info
+        highlight_self:clear()
+        local hold_pos = highlight_self.view:screenToPageTransform(ges.pos)
+        if not hold_pos then
+            return false
+        end
+
+        local rect = highlight_self.ui.document:getPanelFromPage(hold_pos.page, hold_pos)
+        if not rect then
+            return false
+        end
+
+        local image, rotate = highlight_self.ui.document:drawPagePart(hold_pos.page, rect, 0)
+        if not image then
+            return false
+        end
+
+        -- Get mokuro blocks for this panel
+        local page_data = mokuro_reader.parser:getPageData(mokuro_reader.mokuro_data, hold_pos.page)
+        if not page_data or not page_data.blocks or #page_data.blocks == 0 then
+            -- No mokuro data for this page, use original viewer
+            logger.dbg("MokuroReader: No mokuro blocks for panel, using standard viewer")
+            return original_onPanelZoom(highlight_self, arg, ges)
+        end
+
+        -- Filter blocks that are within the panel
+        local panel_blocks = mokuro_reader:getBlocksInPanel(page_data, rect)
+
+        if #panel_blocks == 0 then
+            -- No blocks in this panel, use original viewer
+            logger.dbg("MokuroReader: No mokuro blocks in panel, using standard viewer")
+            return original_onPanelZoom(highlight_self, arg, ges)
+        end
+
+        logger.info("MokuroReader: Found", #panel_blocks, "blocks in panel, showing mokuro panel viewer")
+
+        -- Show our custom panel viewer with mokuro support
+        mokuro_reader:showMokuroPanelViewer(image, rotate, rect, page_data, panel_blocks, hold_pos.page)
+
+        return true
+    end
+
+    self.ui.highlight._mokuro_panel_zoom_hooked = true
+    logger.info("MokuroReader: Panel zoom hooked successfully")
+end
+
+function MokuroReader:getBlocksInPanel(page_data, panel_rect)
+    local blocks_in_panel = {}
+
+    -- panel_rect is in page coordinates (from getPanelFromPage)
+    -- mokuro blocks are in image coordinates
+    -- We need to convert panel_rect to image coordinates
+
+    local img_w = page_data.img_width
+    local img_h = page_data.img_height
+
+    -- Get page dimensions from document
+    local page_dimen = self.ui.document:getPageDimensions(1, 1, 0)
+    local page_w = page_dimen.w
+    local page_h = page_dimen.h
+
+    -- Scale factor from page to image coordinates
+    local scale_x = img_w / page_w
+    local scale_y = img_h / page_h
+
+    -- Convert panel rect to image coordinates
+    local panel_x1 = panel_rect.x * scale_x
+    local panel_y1 = panel_rect.y * scale_y
+    local panel_x2 = (panel_rect.x + panel_rect.w) * scale_x
+    local panel_y2 = (panel_rect.y + panel_rect.h) * scale_y
+
+    logger.dbg(string.format("MokuroReader: Panel in image coords: (%.1f,%.1f)-(%.1f,%.1f)",
+                            panel_x1, panel_y1, panel_x2, panel_y2))
+
+    -- Check each block
+    for i, block in ipairs(page_data.blocks) do
+        local box = block.box
+        if box and #box >= 4 then
+            local block_x1, block_y1, block_x2, block_y2 = box[1], box[2], box[3], box[4]
+
+            -- Check if block center is inside panel (more lenient than full overlap)
+            local block_cx = (block_x1 + block_x2) / 2
+            local block_cy = (block_y1 + block_y2) / 2
+
+            if block_cx >= panel_x1 and block_cx <= panel_x2 and
+               block_cy >= panel_y1 and block_cy <= panel_y2 then
+                -- Store block with adjusted coordinates relative to panel
+                table.insert(blocks_in_panel, {
+                    block = block,
+                    -- Coordinates relative to panel (in image space)
+                    rel_x1 = block_x1 - panel_x1,
+                    rel_y1 = block_y1 - panel_y1,
+                    rel_x2 = block_x2 - panel_x1,
+                    rel_y2 = block_y2 - panel_y1,
+                    -- Panel dimensions in image space
+                    panel_w = panel_x2 - panel_x1,
+                    panel_h = panel_y2 - panel_y1,
+                })
+                logger.dbg(string.format("MokuroReader: Block %d is in panel", i))
+            end
+        end
+    end
+
+    return blocks_in_panel
+end
+
+function MokuroReader:showMokuroPanelViewer(image, rotate, panel_rect, page_data, panel_blocks, page_no)
+    local ImageViewer = require("ui/widget/imageviewer")
+    local Blitbuffer = require("ffi/blitbuffer")
+
+    logger.info("=== PANEL ZOOM DEBUG INFO ===")
+    logger.info(string.format("Panel image size: %dx%d", image:getWidth(), image:getHeight()))
+    logger.info(string.format("Page data size: %dx%d", page_data.img_width, page_data.img_height))
+    logger.info(string.format("Number of blocks in panel: %d", #panel_blocks))
+
+    -- Draw tap zone indicators directly on the image if enabled
+    if self.show_tap_zones_in_panel and panel_blocks and #panel_blocks > 0 then
+        -- Get image dimensions
+        local img_w = image:getWidth()
+        local img_h = image:getHeight()
+
+        logger.info(string.format("Drawing indicators on %dx%d image", img_w, img_h))
+
+        -- Draw rectangles for each block
+        for i, block_info in ipairs(panel_blocks) do
+            -- Calculate position in image coordinates
+            local scale_x = img_w / block_info.panel_w
+            local scale_y = img_h / block_info.panel_h
+
+            local x = math.floor(block_info.rel_x1 * scale_x)
+            local y = math.floor(block_info.rel_y1 * scale_y)
+            local w = math.floor((block_info.rel_x2 - block_info.rel_x1) * scale_x)
+            local h = math.floor((block_info.rel_y2 - block_info.rel_y1) * scale_y)
+
+            logger.info(string.format("  Drawing at: (%d,%d) size: %dx%d", x, y, w, h))
+
+            -- Draw a border (4 pixels thick for visibility)
+            local thickness = 4
+            local color = Blitbuffer.COLOR_DARK_GRAY
+
+            -- Top border
+            image:paintRect(x, y, w, thickness, color)
+            -- Bottom border
+            image:paintRect(x, y + h - thickness, w, thickness, color)
+            -- Left border
+            image:paintRect(x, y, thickness, h, color)
+            -- Right border
+            image:paintRect(x + w - thickness, y, thickness, h, color)
+        end
+
+        logger.info(string.format("MokuroReader: Drew %d tap zone indicators on image", #panel_blocks))
+    end
+
+    -- Create the standard ImageViewer
+    local imgviewer = ImageViewer:new{
+        image = image,
+        image_disposable = false,
+        with_title_bar = false,
+        fullscreen = true,
+        rotated = rotate,
+    }
+
+    -- Store mokuro data in the viewer
+    imgviewer._mokuro_panel_blocks = panel_blocks
+    imgviewer._mokuro_reader = self
+    imgviewer._mokuro_page_data = page_data
+
+    -- Save original onTap if it exists
+    local original_onTap = imgviewer.onTap
+
+    -- Add tap handler for mokuro
+    imgviewer.onTap = function(viewer_self, arg, ges)
+        -- Try to find a mokuro block at tap position
+        local block_info = self:findBlockInPanelViewer(viewer_self, ges.pos)
+
+        if block_info then
+            -- Store Anki context so screenshot/sentence-mining works from the panel
+            self._anki_context = {
+                page_no = page_no,
+                page_data = page_data,
+                block = block_info.block,
+            }
+            -- Reuse the standard popup (carries selection / Anki context features)
+            self:showMokuroPopup(block_info.block)
+            return true
+        end
+
+        -- No block found, use original behavior (close viewer)
+        if original_onTap then
+            return original_onTap(viewer_self, arg, ges)
+        end
+        return false
+    end
+
+    UIManager:show(imgviewer)
+end
+
+function MokuroReader:findBlockInPanelViewer(viewer, tap_pos)
+    if not viewer._mokuro_panel_blocks then
+        return nil
+    end
+
+    -- The ImageViewer displays the panel image on screen
+    -- We need to map tap coordinates to the panel image coordinates
+
+    -- Get the displayed image dimensions from the viewer
+    -- ImageViewer centers the image on screen
+    local img_widget = viewer._image_wg
+    if not img_widget then
+        logger.dbg("MokuroReader: No image widget in viewer")
+        return nil
+    end
+
+    -- Get the actual displayed size and position
+    local img_dimen = img_widget.dimen
+    if not img_dimen then
+        logger.dbg("MokuroReader: No image dimensions")
+        return nil
+    end
+
+    -- Check if tap is within the image area
+    if tap_pos.x < img_dimen.x or tap_pos.x > img_dimen.x + img_dimen.w or
+       tap_pos.y < img_dimen.y or tap_pos.y > img_dimen.y + img_dimen.h then
+        logger.dbg("MokuroReader: Tap outside image area")
+        return nil
+    end
+
+    -- Convert tap to image-relative coordinates
+    local rel_tap_x = tap_pos.x - img_dimen.x
+    local rel_tap_y = tap_pos.y - img_dimen.y
+
+    -- Scale to panel image coordinates
+    -- panel_blocks contain rel_x1, rel_y1, etc. relative to panel in mokuro image space
+    -- We need to map displayed image coordinates to those
+
+    for _, block_info in ipairs(viewer._mokuro_panel_blocks) do
+        -- Scale from screen coordinates to panel coordinates
+        local scale_x = block_info.panel_w / img_dimen.w
+        local scale_y = block_info.panel_h / img_dimen.h
+
+        local tap_in_panel_x = rel_tap_x * scale_x
+        local tap_in_panel_y = rel_tap_y * scale_y
+
+        -- Check if tap is in this block
+        if tap_in_panel_x >= block_info.rel_x1 and tap_in_panel_x <= block_info.rel_x2 and
+           tap_in_panel_y >= block_info.rel_y1 and tap_in_panel_y <= block_info.rel_y2 then
+            logger.info("MokuroReader: Found block in panel viewer")
+            return block_info
+        end
+    end
+
+    logger.dbg("MokuroReader: No block found at tap in panel viewer")
+    return nil
+end
+
 -- begin screenshot functions
 
 function MokuroReader:_findImageEntry(reader, page_data, page_no)
@@ -1213,6 +1498,30 @@ function MokuroReader:addToMainMenu(menu_items)
                     self.enabled = not self.enabled
                     UIManager:show(InfoMessage:new{
                         text = self.enabled and _("Mokuro enabled") or _("Mokuro disabled"),
+                    })
+                end,
+            },
+            {
+                text = _("Enable in Panel Zoom"),
+                checked_func = function()
+                    return self.panel_zoom_enabled
+                end,
+                callback = function()
+                    self.panel_zoom_enabled = not self.panel_zoom_enabled
+                    UIManager:show(InfoMessage:new{
+                        text = self.panel_zoom_enabled and _("Mokuro in panel zoom enabled") or _("Mokuro in panel zoom disabled"),
+                    })
+                end,
+            },
+            {
+                text = _("Show Tap Zones in Panel Zoom"),
+                checked_func = function()
+                    return self.show_tap_zones_in_panel
+                end,
+                callback = function()
+                    self.show_tap_zones_in_panel = not self.show_tap_zones_in_panel
+                    UIManager:show(InfoMessage:new{
+                        text = self.show_tap_zones_in_panel and _("Tap zone indicators enabled") or _("Tap zone indicators disabled"),
                     })
                 end,
             },
