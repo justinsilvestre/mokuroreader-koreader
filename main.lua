@@ -505,6 +505,10 @@ function MokuroReader:checkAndLoadMokuro()
 
         -- Hook into panel zoom if available
         self:hookPanelZoom()
+
+        -- Strip CJK spaces from selections made inside KOReader's dictionary
+        -- popup (DictQuickLookup), which otherwise re-looks-up "全 体 象".
+        self:hookDictionaryCjkCleanup()
     else
         logger.dbg("MokuroReader: No mokuro data in this CBZ")
     end
@@ -563,14 +567,59 @@ end
 -- Function to remove spaces between CJK characters (like the patch)
 local function strip_cjk_spaces(s)
     if not s then return s end
-    -- Pattern matches CJK character + space + CJK character
-    local pattern = "([\227-\239][\128-\191][\128-\191])%s+([\227-\239][\128-\191][\128-\191])"
-    local result = s
-    local count
+    -- KOReader's TextBoxWidget inserts whitespace at wrap points, sometimes as
+    -- Unicode spaces (NBSP, U+3000, etc.) that Lua's %s does NOT match.
+    -- Normalize them to ASCII space first so the CJK-adjacent pass below sees them.
+    s = s:gsub("\194\160", " ")            -- U+00A0 no-break space
+    s = s:gsub("\227\128\128", " ")        -- U+3000 ideographic space
+    s = s:gsub("\226\128[\128-\139]", " ") -- U+2000..U+200B (incl. zero-width space)
+    s = s:gsub("\226\128\175", " ")        -- U+202F narrow no-break space
+    s = s:gsub("\226\129\159", " ")        -- U+205F medium math space
+    s = s:gsub("\239\187\191", "")         -- U+FEFF zero-width no-break space / BOM
+
+    local cjk = "[\227-\239][\128-\191][\128-\191]"
+    local result, count = s
     repeat
-        result, count = result:gsub(pattern, "%1%2")
+        result, count = result:gsub("(" .. cjk .. ")%s+", "%1")  -- space after a CJK char
+        local c2
+        result, c2 = result:gsub("%s+(" .. cjk .. ")", "%1")     -- space before a CJK char
+        count = count + c2
     until count == 0
     return result
+end
+
+--[[
+    Monkey-patch KOReader's ReaderDictionary:cleanSelection so that any
+    dictionary/Wikipedia lookup (including text selected INSIDE the dictionary
+    popup, which never passes through this plugin's own popup) has spaces
+    between CJK characters removed. KOReader core only converts NBSP->space and
+    trims the ends; it never strips inter-CJK spaces, so selecting "全体象" in
+    the definition re-looks-up "全 体 象".
+]]--
+function MokuroReader:hookDictionaryCjkCleanup()
+    local ok, ReaderDictionary = pcall(require, "apps/reader/modules/readerdictionary")
+    if not ok or not ReaderDictionary then
+        logger.warn("MokuroReader: could not require ReaderDictionary for CJK cleanup hook")
+        return
+    end
+
+    if ReaderDictionary._mokuro_cjk_cleanup_hooked then
+        return
+    end
+
+    local orig_cleanSelection = ReaderDictionary.cleanSelection
+    ReaderDictionary.cleanSelection = function(rd_self, text, is_sane)
+        local before = orig_cleanSelection(rd_self, text, is_sane)
+        local after = strip_cjk_spaces(before)
+        if before ~= after then
+            logger.dbg("MokuroReader: dict cleanSelection stripped CJK spaces:",
+                "[" .. tostring(before) .. "] -> [" .. tostring(after) .. "]")
+        end
+        return after
+    end
+
+    ReaderDictionary._mokuro_cjk_cleanup_hooked = true
+    logger.info("MokuroReader: ReaderDictionary CJK cleanup hooked")
 end
 
 --[[
@@ -838,7 +887,7 @@ function MokuroReader:showMokuroPopupWithText(block, block_text)
                 if selected_text and selected_text ~= "" then
                     -- CRITICAL: Clean up CJK spaces before dictionary lookup!
                     local cleaned_text = strip_cjk_spaces(selected_text)
-                    
+
                     logger.info("MokuroReader: Selected text:", selected_text)
                     logger.info("MokuroReader: Cleaned text:", cleaned_text)
                     logger.info("MokuroReader: Block text:", block_text)
