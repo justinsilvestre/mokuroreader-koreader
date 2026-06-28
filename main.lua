@@ -509,6 +509,9 @@ function MokuroReader:checkAndLoadMokuro()
         -- Strip CJK spaces from selections made inside KOReader's dictionary
         -- popup (DictQuickLookup), which otherwise re-looks-up "全 体 象".
         self:hookDictionaryCjkCleanup()
+
+        -- Retry failed lookups with trailing grammatical particles stripped.
+        self:hookDictionaryParticleFallback()
     else
         logger.dbg("MokuroReader: No mokuro data in this CBZ")
     end
@@ -588,6 +591,80 @@ local function strip_cjk_spaces(s)
     return result
 end
 
+-- Trailing-particle fallback -------------------------------------------------
+-- When a dictionary lookup of a CJK word returns no results, it is often
+-- because the selection grabbed a trailing grammatical particle (e.g. the user
+-- could only select "全体像じゃ" when they wanted "全体像"). We retry the lookup
+-- after stripping such a particle. The list is loaded from particles.txt next
+-- to this file when present, with PARTICLE_DEFAULTS below as a fallback.
+
+local PARTICLE_DEFAULTS = {
+    "だ", "じゃ", "だよ", "だね", "だぞ", "だぜ", "だわ", "は", "が", "を",
+    "に", "へ", "で", "と", "も", "か", "や", "の", "ね", "よ", "な", "ぞ",
+    "さ", "わ", "ぜ", "にも", "でも", "から", "まで", "では", "には", "とも",
+    "など", "のに", "ので", "けど", "だけ", "しか", "さえ", "ほど", "って",
+    "より", "がね", "かな", "かも", "のね", "のよ", "ばかり", "だって",
+    "なんて", "くらい", "ぐらい", "として", "による",
+}
+
+local _particles_sorted = nil
+
+local function _get_plugin_dir()
+    local src = debug.getinfo(1, "S").source
+    -- source looks like "@/path/to/mokuroreader.koplugin/main.lua"
+    return src and src:match("^@(.*)[/\\][^/\\]+$") or nil
+end
+
+local function _load_particles()
+    if _particles_sorted then return _particles_sorted end
+
+    local list, seen = {}, {}
+    local function add(p)
+        p = p and p:gsub("%s+", "")  -- drop CR/LF/spaces
+        if p and p ~= "" and not seen[p] then
+            seen[p] = true
+            list[#list + 1] = p
+        end
+    end
+
+    -- Prefer an editable particles.txt sitting next to this plugin file.
+    local dir = _get_plugin_dir()
+    if dir then
+        local f = io.open(dir .. "/particles.txt", "r")
+        if f then
+            for line in f:lines() do add(line) end
+            f:close()
+        end
+    end
+
+    -- Fall back to (or top up from) the built-in defaults.
+    if #list == 0 then
+        for _, p in ipairs(PARTICLE_DEFAULTS) do add(p) end
+    end
+
+    -- Longest suffix first, so we strip the maximal particle on each pass.
+    -- All entries are hiragana (3 bytes/char), so byte length ordering matches
+    -- character length ordering.
+    table.sort(list, function(a, b) return #a > #b end)
+
+    _particles_sorted = list
+    logger.info("MokuroReader: loaded", #list, "lookup particles",
+        dir and ("(dir: " .. dir .. ")") or "(no plugin dir)")
+    return list
+end
+
+-- Strip the longest matching trailing particle, keeping at least one CJK
+-- character (3 bytes) in front of it. Returns nil if nothing matched.
+local function strip_trailing_particle(word)
+    if not word or word == "" then return nil end
+    for _, p in ipairs(_load_particles()) do
+        if #word - #p >= 3 and word:sub(-#p) == p then
+            return word:sub(1, #word - #p)
+        end
+    end
+    return nil
+end
+
 --[[
     Monkey-patch KOReader's ReaderDictionary:cleanSelection so that any
     dictionary/Wikipedia lookup (including text selected INSIDE the dictionary
@@ -620,6 +697,57 @@ function MokuroReader:hookDictionaryCjkCleanup()
 
     ReaderDictionary._mokuro_cjk_cleanup_hooked = true
     logger.info("MokuroReader: ReaderDictionary CJK cleanup hooked")
+end
+
+--[[
+    Monkey-patch KOReader's ReaderDictionary:startSdcv so that a lookup which
+    returns no results is retried with a trailing grammatical particle removed.
+    startSdcv() returns the results array (a no-result is results[1].no_result),
+    and runs *before* the dictionary window is shown, so we can swap in the
+    successful results transparently. Successful lookups incur no extra work.
+]]--
+function MokuroReader:hookDictionaryParticleFallback()
+    local ok, ReaderDictionary = pcall(require, "apps/reader/modules/readerdictionary")
+    if not ok or not ReaderDictionary then
+        logger.warn("MokuroReader: could not require ReaderDictionary for particle fallback")
+        return
+    end
+
+    if ReaderDictionary._mokuro_particle_fallback_hooked then
+        return
+    end
+
+    local function failed(r)
+        -- A genuine "no results" (not a user-cancelled lookup).
+        return r and r[1] and r[1].no_result and not r[1].lookup_cancelled
+    end
+
+    local orig_startSdcv = ReaderDictionary.startSdcv
+    ReaderDictionary.startSdcv = function(rd_self, word, dict_names, fuzzy_search)
+        local results = orig_startSdcv(rd_self, word, dict_names, fuzzy_search)
+        if not failed(results) then
+            return results
+        end
+
+        -- Retry, stripping trailing particles one at a time (longest first).
+        -- Bounded so a pathological string can't loop forever.
+        local candidate = word
+        for _ = 1, 4 do
+            local stripped = strip_trailing_particle(candidate)
+            if not stripped then break end
+            local retry = orig_startSdcv(rd_self, stripped, dict_names, fuzzy_search)
+            if not failed(retry) then
+                logger.info("MokuroReader: particle fallback lookup", word, "->", stripped)
+                return retry
+            end
+            candidate = stripped
+        end
+
+        return results  -- give back the original no-result
+    end
+
+    ReaderDictionary._mokuro_particle_fallback_hooked = true
+    logger.info("MokuroReader: ReaderDictionary particle fallback hooked")
 end
 
 --[[
