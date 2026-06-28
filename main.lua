@@ -1154,22 +1154,69 @@ function MokuroReader:findBlockAtPosition(page_data, tap_pos)
         return nil
     end
     
-    -- Single page mode: original logic
-    -- Calculate how the image is scaled on screen
-    -- KOReader fits the image to screen, so we need to calculate the scale
+    -- Single page mode.
+    -- Use KOReader's own screen->page transform, which accounts for the current
+    -- zoom level AND pan/scroll offset. The previous implementation assumed the
+    -- page was always fit-to-screen and centered, so tap zones only lined up in
+    -- the "full page" zoom mode and broke under zoom-to-width / manual zoom /
+    -- panning.
+    local view = self.ui.view
+    if view and view.screenToPageTransform then
+        -- Pass a fresh table so we never mutate ges.pos.
+        local pos = view:screenToPageTransform({ x = tap_pos.x, y = tap_pos.y })
+        if not pos then
+            logger.dbg("MokuroReader: tap outside any page area")
+            return nil
+        end
+
+        local pageno = pos.page or self.ui:getCurrentPage()
+
+        -- pos.x/pos.y are in page-native coordinates. Map them to mokuro image
+        -- coordinates (these usually match 1:1, but compute the ratio to be safe).
+        local page_w, page_h = img_w, img_h
+        local ok, native = pcall(function()
+            return self.ui.document:getNativePageDimensions(pageno)
+        end)
+        if ok and native and native.w and native.h and native.w > 0 and native.h > 0 then
+            page_w, page_h = native.w, native.h
+        end
+
+        local mokuro_x = pos.x * (img_w / page_w)
+        local mokuro_y = pos.y * (img_h / page_h)
+
+        logger.dbg(string.format(
+            "MokuroReader: tap (%d,%d) -> page %s (%.1f,%.1f) -> mokuro (%.1f,%.1f) zoom %.3f",
+            tap_pos.x, tap_pos.y, tostring(pageno), pos.x, pos.y, mokuro_x, mokuro_y, pos.zoom or 0))
+
+        for i, block in ipairs(page_data.blocks) do
+            local box = block.box
+            if box and #box >= 4 and
+               mokuro_x >= box[1] and mokuro_x <= box[3] and
+               mokuro_y >= box[2] and mokuro_y <= box[4] then
+                logger.info(string.format("MokuroReader: Found block %d at tap position", i))
+                return block
+            end
+        end
+
+        logger.dbg("MokuroReader: No block found at tap position")
+        return nil
+    end
+
+    -- Fallback for KOReader builds without screenToPageTransform: assume the
+    -- image is fit-to-screen and centered (original behaviour).
     local scale_w = screen_w / img_w
     local scale_h = screen_h / img_h
     scale = math.min(scale_w, scale_h)  -- Fit to screen
-    
+
     -- Calculate offsets (image is centered)
     local scaled_w = img_w * scale
     local scaled_h = img_h * scale
     offset_x = (screen_w - scaled_w) / 2
     offset_y = (screen_h - scaled_h) / 2
-    
+
     logger.dbg(string.format("MokuroReader: Image %dx%d, Screen %dx%d, Scale %.3f, Offset %d,%d",
                             img_w, img_h, screen_w, screen_h, scale, offset_x, offset_y))
-    
+
     -- Check each block
     for i, block in ipairs(page_data.blocks) do
         local box = block.box
@@ -1179,7 +1226,7 @@ function MokuroReader:findBlockAtPosition(page_data, tap_pos)
             local y1 = box[2] * scale + offset_y
             local x2 = box[3] * scale + offset_x
             local y2 = box[4] * scale + offset_y
-            
+
             -- Check if tap is inside this block
             if tap_pos.x >= x1 and tap_pos.x <= x2 and
                tap_pos.y >= y1 and tap_pos.y <= y2 then
@@ -1188,7 +1235,7 @@ function MokuroReader:findBlockAtPosition(page_data, tap_pos)
             end
         end
     end
-    
+
     logger.dbg("MokuroReader: No block found at tap position")
     return nil
 end
@@ -1251,7 +1298,7 @@ function MokuroReader:hookPanelZoom()
         end
 
         -- Filter blocks that are within the panel
-        local panel_blocks = mokuro_reader:getBlocksInPanel(page_data, rect)
+        local panel_blocks = mokuro_reader:getBlocksInPanel(page_data, rect, hold_pos.page)
 
         if #panel_blocks == 0 then
             -- No blocks in this panel, use original viewer
@@ -1271,24 +1318,44 @@ function MokuroReader:hookPanelZoom()
     logger.info("MokuroReader: Panel zoom hooked successfully")
 end
 
-function MokuroReader:getBlocksInPanel(page_data, panel_rect)
+function MokuroReader:getBlocksInPanel(page_data, panel_rect, page_no)
     local blocks_in_panel = {}
 
-    -- panel_rect is in page coordinates (from getPanelFromPage)
-    -- mokuro blocks are in image coordinates
-    -- We need to convert panel_rect to image coordinates
+    -- panel_rect is in NATIVE page coordinates (getPanelFromPage builds its
+    -- context with bbox = getNativePageDimensions(page_no) at zoom 1.0).
+    -- mokuro blocks are in mokuro image coordinates. Convert panel_rect to
+    -- mokuro image coordinates using the SAME page dimensions getPanelFromPage
+    -- used, for the SAME page (the previous code used getPageDimensions(1,1,0),
+    -- i.e. page 1, which is wrong whenever the tapped page differs in size).
 
     local img_w = page_data.img_width
     local img_h = page_data.img_height
 
-    -- Get page dimensions from document
-    local page_dimen = self.ui.document:getPageDimensions(1, 1, 0)
-    local page_w = page_dimen.w
-    local page_h = page_dimen.h
+    local page_w, page_h
+    local ok, native = pcall(function()
+        return self.ui.document:getNativePageDimensions(page_no or self.ui:getCurrentPage())
+    end)
+    if ok and native and native.w and native.h and native.w > 0 and native.h > 0 then
+        page_w, page_h = native.w, native.h
+    else
+        local page_dimen = self.ui.document:getPageDimensions(1, 1, 0)
+        page_w, page_h = page_dimen.w, page_dimen.h
+    end
 
     -- Scale factor from page to image coordinates
     local scale_x = img_w / page_w
     local scale_y = img_h / page_h
+
+    -- TEMP DEBUG: dump the numbers behind the panel->mokuro conversion.
+    do
+        local pd1 = self.ui.document:getPageDimensions(1, 1, 0)
+        logger.warn(string.format(
+            "MokuroReader PANELDBG page %s | mokuro img %dx%d | native %sx%s | getPageDimensions(1,1,0) %sx%s | scale %.4f,%.4f | rect x%s y%s w%s h%s",
+            tostring(page_no), img_w, img_h, tostring(page_w), tostring(page_h),
+            tostring(pd1 and pd1.w), tostring(pd1 and pd1.h), scale_x, scale_y,
+            tostring(panel_rect.x), tostring(panel_rect.y),
+            tostring(panel_rect.w), tostring(panel_rect.h)))
+    end
 
     -- Convert panel rect to image coordinates
     local panel_x1 = panel_rect.x * scale_x
@@ -1391,6 +1458,11 @@ function MokuroReader:showMokuroPanelViewer(image, rotate, panel_rect, page_data
     imgviewer._mokuro_panel_blocks = panel_blocks
     imgviewer._mokuro_reader = self
     imgviewer._mokuro_page_data = page_data
+    -- Native pixel size of the panel image we drew the blocks on. Needed to map
+    -- a tap back to block coordinates, since ImageViewer/ImageWidget apply their
+    -- own scale + pan on top of this image.
+    imgviewer._mokuro_panel_img_w = image:getWidth()
+    imgviewer._mokuro_panel_img_h = image:getHeight()
 
     -- Save original onTap if it exists
     local original_onTap = imgviewer.onTap
@@ -1423,54 +1495,84 @@ function MokuroReader:showMokuroPanelViewer(image, rotate, panel_rect, page_data
 end
 
 function MokuroReader:findBlockInPanelViewer(viewer, tap_pos)
-    if not viewer._mokuro_panel_blocks then
+    local blocks = viewer._mokuro_panel_blocks
+    if not blocks then
         return nil
     end
 
-    -- The ImageViewer displays the panel image on screen
-    -- We need to map tap coordinates to the panel image coordinates
-
-    -- Get the displayed image dimensions from the viewer
-    -- ImageViewer centers the image on screen
-    local img_widget = viewer._image_wg
-    if not img_widget then
+    local iw = viewer._image_wg
+    if not iw then
         logger.dbg("MokuroReader: No image widget in viewer")
         return nil
     end
 
-    -- Get the actual displayed size and position
-    local img_dimen = img_widget.dimen
-    if not img_dimen then
-        logger.dbg("MokuroReader: No image dimensions")
+    -- Make sure the widget is rendered so scale_factor / offsets are populated.
+    if iw._render then
+        pcall(function() iw:_render() end)
+    end
+
+    -- iw.dimen is the image widget's viewport on screen (its width/height box),
+    -- NOT the rendered image bounds. ImageWidget scales the source image by
+    -- scale_factor and pans it via _offset_x/_offset_y inside that box.
+    local dimen = iw.dimen
+    if not dimen then
+        logger.dbg("MokuroReader: No image widget dimen")
         return nil
     end
 
-    -- Check if tap is within the image area
-    if tap_pos.x < img_dimen.x or tap_pos.x > img_dimen.x + img_dimen.w or
-       tap_pos.y < img_dimen.y or tap_pos.y > img_dimen.y + img_dimen.h then
-        logger.dbg("MokuroReader: Tap outside image area")
+    -- Tap must be inside the viewport.
+    if tap_pos.x < dimen.x or tap_pos.x >= dimen.x + dimen.w or
+       tap_pos.y < dimen.y or tap_pos.y >= dimen.y + dimen.h then
+        logger.dbg("MokuroReader: Tap outside panel image area")
         return nil
     end
 
-    -- Convert tap to image-relative coordinates
-    local rel_tap_x = tap_pos.x - img_dimen.x
-    local rel_tap_y = tap_pos.y - img_dimen.y
+    local P_w = viewer._mokuro_panel_img_w
+    local P_h = viewer._mokuro_panel_img_h
+    if not P_w or not P_h or P_w <= 0 or P_h <= 0 then
+        logger.dbg("MokuroReader: Missing panel image dimensions")
+        return nil
+    end
 
-    -- Scale to panel image coordinates
-    -- panel_blocks contain rel_x1, rel_y1, etc. relative to panel in mokuro image space
-    -- We need to map displayed image coordinates to those
+    local sf = iw.scale_factor or 1
+    if sf == 0 then sf = 1 end  -- 0 means "scale to fit"; resolved during render
+    local off_x = iw._offset_x or 0
+    local off_y = iw._offset_y or 0
 
-    for _, block_info in ipairs(viewer._mokuro_panel_blocks) do
-        -- Scale from screen coordinates to panel coordinates
-        local scale_x = block_info.panel_w / img_dimen.w
-        local scale_y = block_info.panel_h / img_dimen.h
+    -- Invert ImageWidget's paint transform:
+    --   screen -> scaled-buffer pixel -> source (rotated, unscaled) pixel
+    -- paintTo() blits from _bb at (off_x, off_y) to dimen, so:
+    local rx = ((tap_pos.x - dimen.x) + off_x) / sf
+    local ry = ((tap_pos.y - dimen.y) + off_y) / sf
 
-        local tap_in_panel_x = rel_tap_x * scale_x
-        local tap_in_panel_y = rel_tap_y * scale_y
+    -- Undo any auto-rotation (imageviewer_rotate_auto_for_best_fit; off by
+    -- default) to recover the pixel in the panel image we drew blocks on.
+    -- When rotated, the rendered buffer's width/height are swapped (P_h x P_w).
+    local angle = iw.rotation_angle or 0
+    local px, py
+    if angle == 90 then
+        px = ry
+        py = (P_h - 1) - rx
+    elseif angle == 270 then
+        px = (P_w - 1) - ry
+        py = rx
+    else
+        px, py = rx, ry
+    end
 
-        -- Check if tap is in this block
-        if tap_in_panel_x >= block_info.rel_x1 and tap_in_panel_x <= block_info.rel_x2 and
-           tap_in_panel_y >= block_info.rel_y1 and tap_in_panel_y <= block_info.rel_y2 then
+    if px < 0 or px >= P_w or py < 0 or py >= P_h then
+        logger.dbg("MokuroReader: Tap maps outside panel image content")
+        return nil
+    end
+
+    -- Map panel image pixels -> mokuro panel coordinate space, where the block
+    -- rectangles (rel_x1..rel_y2) live.
+    for _, block_info in ipairs(blocks) do
+        local mokuro_x = px * (block_info.panel_w / P_w)
+        local mokuro_y = py * (block_info.panel_h / P_h)
+
+        if mokuro_x >= block_info.rel_x1 and mokuro_x <= block_info.rel_x2 and
+           mokuro_y >= block_info.rel_y1 and mokuro_y <= block_info.rel_y2 then
             logger.info("MokuroReader: Found block in panel viewer")
             return block_info
         end
