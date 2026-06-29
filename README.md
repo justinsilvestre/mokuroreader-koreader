@@ -22,6 +22,31 @@ Read manga with mokuro OCR support directly in KOReader!
 3. **Restart** KOReader
 4. Open a mokuro-processed CBZ and start reading!
 
+## Quick installation (from Linux/Mac to Android):
+
+Here is a command to copy the plugin to your KOReader plugins folder (adjust the path as needed):
+
+```bash
+# Run this from the root of this repo. Create the plugin folder on your
+# device first, then push the plugin files into it:
+adb shell mkdir -p /sdcard/koreader/plugins/mokuroreader.koplugin
+adb push main.lua _meta.lua mokuroparser.lua \
+    mokuro_geometry.lua mokuro_text.lua mokuro_paths.lua \
+    /sdcard/koreader/plugins/mokuroreader.koplugin/
+
+# Optional: push particles.txt too, to override the built-in particle list
+# used by the dictionary-lookup fallback (otherwise the defaults are used):
+# adb push particles.txt /sdcard/koreader/plugins/mokuroreader.koplugin/
+```
+
+To restart the app from your computer:
+
+```bash
+# Force-stop KOReader, then relaunch it (so the plugin is reloaded):
+adb shell am force-stop org.koreader.launcher
+adb shell monkey -p org.koreader.launcher -c android.intent.category.LAUNCHER 1
+```
+
 ## Usage
 
 ### Preparing manga

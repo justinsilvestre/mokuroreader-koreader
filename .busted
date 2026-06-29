@@ -1,0 +1,10 @@
+-- Configuration for the busted test runner (https://lunarmod.github.io/busted).
+-- Only used if busted is installed (`luarocks install busted`); otherwise run
+-- the bundled runner: `luajit spec/run.lua`.
+return {
+    default = {
+        ROOT = { "spec" },
+        pattern = "_spec",
+        lpath = "spec/support/?.lua;spec/?.lua",
+    },
+}
